@@ -287,7 +287,7 @@ Use React DevTools Profiler to identify performance bottlenecks.
 
 ## ❓ Questions?
 
-- Check existing [Issues](../../issues) and [Discussions](../../discussions)
+- Check existing [Issues](/issues)
 - Review the [README](./README.md) for project overview
 - Contact the WSO2 development team
 
