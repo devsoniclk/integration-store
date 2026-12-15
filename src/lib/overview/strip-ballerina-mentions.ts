@@ -48,6 +48,8 @@ interface Rule {
 
 interface SentenceRule extends Rule {
   test: RegExp;
+  /** Optional veto: the sentence looks like the rule's shape but names another subject. */
+  decline?: (sentence: string) => boolean;
 }
 
 interface ReplaceRule extends Rule {
@@ -90,7 +92,74 @@ export interface MentionOptions {
 
 const OPEN = '\uE000';
 const CLOSE = '\uE001';
+// Abbreviations are masked separately from code and link targets: a rule that sees one
+// cannot tell whether the sentence goes on ("etc." then a clause) or coordinates
+// ("vs. Java"), so it must leave the phrase alone, while an inline code span or a link
+// target after the mention is an ordinary continuation.
+const ABBREV_OPEN = '\uE004';
+const ABBREV_CLOSE = '\uE005';
 const TOKEN_RE = new RegExp(`${OPEN}(\\d+)${CLOSE}`, 'g');
+const ABBREV_RE = new RegExp(`${ABBREV_OPEN}(\\d+)${ABBREV_CLOSE}`, 'g');
+
+/**
+ * Words that join the mention to something else instead of continuing a phrase about the
+ * language: "Connectors for Ballerina and Java" names two languages, while "Base package
+ * for Ballerina containing types" goes on to describe the package. Coordinators are a
+ * closed grammatical class, so this answers the question by grammar rather than by an open
+ * list of the words we happened to think of. Case does not matter: "AND" in a heading is
+ * the same word.
+ */
+const COORDINATORS = new Set([
+  'and',
+  'or',
+  'nor',
+  'but',
+  'yet',
+  'so',
+  'plus',
+  'as',
+  'along',
+  'together',
+  'versus',
+  'vs',
+  'alongside',
+  'also',
+  'both',
+  'either',
+  'neither',
+  '&',
+  '+',
+]);
+
+/** The word that follows `offset`, or "" when none does. */
+const nextWord = (str: string, offset: number): string => {
+  const m = /^\s*([A-Za-z][A-Za-z'\u2019/+-]*|&|\+)/.exec(str.slice(offset));
+  return m ? m[1] : '';
+};
+
+/**
+ * True when the word after a match joins the mention to another subject. A rule that would
+ * cut the phrase out declines instead, so the sentence keeps its meaning and the mention is
+ * reported as residual, which is this module's contract for anything it does not recognise.
+ */
+/**
+ * True when what follows belongs to the mention itself ("the Ballerina language", which
+ * for-the-language owns) or joins it to another subject. Either way a narrower rule must
+ * leave the phrase alone rather than cut part of it out.
+ */
+const keepsMentionWhole = (str: string, offset: number): boolean => {
+  // What decides is the next WORD, not the next token: an inline code span or a link
+  // target sits between the mention and the word that follows it, and the coordination
+  // is often one span later ("for Ballerina `core` and Java").
+  const rest = str.slice(offset).replace(/^(?:\s|\uE000\d+\uE001|\uE004\d+\uE005)+/, '');
+  // A comma can introduce either another list member or a modifying clause.
+  // A word ending in "ing" is not enough to tell them apart.
+  if (rest.startsWith(',')) return true;
+  const next = /^([A-Za-z][A-Za-z'\u2019/+-]*|&|\+)/.exec(rest);
+  if (!next) return false;
+  const word = next[1].toLowerCase();
+  return word.split('/').some((part) => COORDINATORS.has(part)) || word === 'language';
+};
 
 /** Sentences about the language itself: dropped whole. Tested against the masked sentence. */
 const SENTENCE_RULES: SentenceRule[] = [
@@ -100,14 +169,28 @@ const SENTENCE_RULES: SentenceRule[] = [
     description:
       'a short sentence that only says it is written in Ballerina ("It is written in Ballerina.")',
     test: /^\s*(?:It|This|The\s+\w+)\s+(?:is|was)\s+(?:written|implemented|built|developed)\s+(?:in|using|with)\s+(?:the\s+)?Ballerina\b[^.]{0,30}\.?\s*$/i,
+    decline: (sentence) => {
+      const mention = /\bBallerina\b/i.exec(sentence);
+      return mention ? keepsMentionWhole(sentence, mention.index + mention[0].length) : false;
+    },
   },
   {
     id: 'about-language',
     example: ['Ballerina is an open-source language. Sends email.', 'Sends email.'],
-    description: 'describes the Ballerina language or platform itself ("Ballerina is ...")',
+    description: 'says what the Ballerina language or platform itself is ("Ballerina is ...")',
+    // Only the boilerplate shape, where the sentence predicates a language or platform of
+    // the mention. "Ballerina provides Kafka support." starts the same way but carries
+    // content about the package, so it is left alone and reported as residual.
+    // Two positive shapes: the sentence predicates a language or platform of the mention
+    // ("Ballerina is an open-source language"), or it says what the language is in a single
+    // short clause ("Ballerina is great"). A sentence that goes on to describe something
+    // else ("Ballerina provides Kafka support") is left alone and reported as residual.
     test: new RegExp(
       `^[^A-Za-z]*(?:the\\s+)?Ballerina(?:\\s+(?:programming\\s+)?(?:language|platform))?\\s+` +
-        `(?:is|provides|offers|has|makes|lets|allows|supports|enables|comes)\\b`,
+        `(?:is|was)\\s+(?:` +
+        `(?:an?\\s+|the\\s+)?[\\w\\s-]{0,40}\\b(?:language|platform)\\b` +
+        `|(?:(?!,|;)[^.!?]){1,40}` +
+        `)\\s*\\.?\\s*$`,
       'i'
     ),
   },
@@ -120,6 +203,14 @@ const SENTENCE_RULES: SentenceRule[] = [
         `(?:language|Central|docs?|documentation|website|home\\s*page))?\\s*\\]${OPEN}`,
       'i'
     ),
+    // "Connectors for [Ballerina](url) and Java." links the language as one of two
+    // subjects, so the sentence is not only about the language and must not be dropped.
+    decline: (sentence: string) => {
+      const link = new RegExp(`\\[\\s*(?:the\\s+)?Ballerina[^\\]]*\\]${OPEN}\\d+${CLOSE}`).exec(
+        sentence
+      );
+      return link ? keepsMentionWhole(sentence, link.index + link[0].length) : false;
+    },
   },
 ];
 
@@ -154,7 +245,8 @@ const REPLACE_RULES: ReplaceRule[] = [
     description: '"(for|in|with|using ...) the Ballerina language"',
     pattern:
       /(?:\s+(?:for|in|with|using|on|via|by))?\s+(?:the\s+)?Ballerina(?:\s+programming)?\s+language\b/gi,
-    replace: () => '',
+    replace: (m: string, offset: number, str: string) =>
+      keepsMentionWhole(str, offset + m.length) ? m : '',
   },
   {
     id: 'written-in-phrase',
@@ -162,7 +254,8 @@ const REPLACE_RULES: ReplaceRule[] = [
     description: '"... implemented / written / built in Ballerina" at the end of a clause',
     pattern:
       /\s+(?:written|implemented|built|developed|designed)\s+(?:in|using|with)\s+(?:the\s+)?Ballerina(?=[.,;:!?)]|$)/gim,
-    replace: () => '',
+    replace: (m: string, offset: number, str: string) =>
+      keepsMentionWhole(str, offset + m.length) ? m : '',
   },
   {
     id: 'trailing-preposition',
@@ -172,7 +265,10 @@ const REPLACE_RULES: ReplaceRule[] = [
     // which has no space in front of the preposition. That placeholder is kept.
     pattern:
       /(\s+|\uE001)(?:for|in|with|using|on|via|from|through|by)\s+(?:the\s+)?Ballerina(?=[.,;:!?)]|$)/gim,
-    replace: (_m: string, lead: string) => (lead === CLOSE ? CLOSE : ''),
+    replace: (m: string, lead: string, offset: number, str: string) => {
+      if (keepsMentionWhole(str, offset + m.length)) return m;
+      return lead === CLOSE ? CLOSE : '';
+    },
   },
   {
     id: 'possessive',
@@ -186,14 +282,35 @@ const REPLACE_RULES: ReplaceRule[] = [
     example: ['Uses Ballerina-based services.', 'Uses services.'],
     description: '"Ballerina-based / -native / -specific ..."',
     pattern: /\bBallerina-(?:based|native|specific|compatible|ready|powered)\s+(\S)/gi,
-    replace: (_m, next, offset, str) => (startsSentence(str, offset) ? next.toUpperCase() : next),
+    // m ends with the first letter of the following word, so the word starts one
+    // character earlier than the end of the match.
+    replace: (m: string, next: string, offset: number, str: string) => {
+      if (keepsMentionWhole(str, offset + m.length - 1)) return m;
+      // At the start of a sentence "Ballerina <word>" is either a noun phrase ("Ballerina
+      // records are typed") or a statement about the language ("Ballerina interoperates
+      // with Java"). The noun phrase is the one where what follows the word is a form of
+      // be, have or a modal; a verb followed by a preposition is the language speaking
+      // about itself. Anything else is ambiguous and stays, reported as residual.
+      if (startsSentence(str, offset)) {
+        const word = nextWord(str, offset + m.length - 1);
+        const after = str.slice(offset + m.length - 1 + word.length).trimStart();
+        const nounPhrase =
+          new RegExp(`^${NOUNS}$`, 'i').test(word) ||
+          /^(?:are|is|was|were|has|have|can|will|may|might|must|should|would|could)\b/i.test(after);
+        if (!nounPhrase) return m;
+      }
+      return startsSentence(str, offset) ? next.toUpperCase() : next;
+    },
   },
   {
     id: 'adjective-before-name',
     example: ['The Ballerina GitHub connector.', 'The GitHub connector.'],
     description: '"Ballerina GitHub connector" -> "GitHub connector"',
     pattern: new RegExp(`\\bBallerina\\s+(?!Central\\b|Swan\\s*Lake\\b)(?=[A-Z0-9${OPEN}])`, 'g'),
-    replace: () => '',
+    // "for Ballerina AND Java" names two subjects, unlike the adjective in "Ballerina
+    // GitHub connector"; a capital letter alone does not tell the two apart.
+    replace: (m: string, offset: number, str: string) =>
+      keepsMentionWhole(str, offset + m.length) ? m : '',
   },
   {
     id: 'adjective-before-noun',
@@ -205,9 +322,24 @@ const REPLACE_RULES: ReplaceRule[] = [
   {
     id: 'preposition-before-word',
     example: ['Base package for Ballerina containing types.', 'Base package containing types.'],
-    description: '"for Ballerina containing ..." -> "containing ..."',
-    pattern: /\s+(?:for|in|with|using|on|via|from)\s+(?:the\s+)?Ballerina\s+(?=[a-z])/g,
-    replace: () => ' ',
+    description:
+      '"for Ballerina containing ..." -> "containing ...", but "for Ballerina and ..." is left whole',
+    // A coordinator after "Ballerina" ("for Ballerina and Java", "with Ballerina plus Java",
+    // "for Ballerina AND Java") joins two subjects rather than continuing the sentence, so
+    // cutting the phrase out would strand the preposition and change the meaning. Those are
+    // left whole for the residual report.
+    pattern:
+      /\s+(?:for|in|with|using|on|via|from)\s+(?:the\s+)?Ballerina\s+(?=(?!language\b)[a-z])/g,
+    replace: (m: string, offset: number, str: string) => {
+      if (keepsMentionWhole(str, offset + m.length)) return m;
+      // Cut only where a positive rule says the phrase is boilerplate: a participle
+      // ("for Ballerina containing data types") or one of the module's nouns continues
+      // it. "in Ballerina in addition to Java" starts another prepositional phrase, so it
+      // stays and is reported as residual.
+      const word = nextWord(str, offset + m.length);
+      const continues = /(?:ing|ed)$/.test(word) || new RegExp(`^${NOUNS}$`, 'i').test(word);
+      return continues ? ' ' : m;
+    },
   },
   {
     id: 'adjective-generic',
@@ -218,7 +350,25 @@ const REPLACE_RULES: ReplaceRule[] = [
       `\\b[Bb]allerina\\s+(?!(?:Central|Swan|and|or|is|are|was|were|can|will|to|for|in|with|as|by|the|a|an|on|of|from|at|but|that|which)\\b)([A-Za-z])`,
       'g'
     ),
-    replace: (_m, next, offset, str) => (startsSentence(str, offset) ? next.toUpperCase() : next),
+    // m ends with the first letter of the following word, so the word starts one
+    // character earlier than the end of the match.
+    replace: (m: string, next: string, offset: number, str: string) => {
+      if (keepsMentionWhole(str, offset + m.length - 1)) return m;
+      // At the start of a sentence "Ballerina <word>" is either a noun phrase ("Ballerina
+      // records are typed") or a statement about the language ("Ballerina interoperates
+      // with Java"). The noun phrase is the one where what follows the word is a form of
+      // be, have or a modal; a verb followed by a preposition is the language speaking
+      // about itself. Anything else is ambiguous and stays, reported as residual.
+      if (startsSentence(str, offset)) {
+        const word = nextWord(str, offset + m.length - 1);
+        const after = str.slice(offset + m.length - 1 + word.length).trimStart();
+        const nounPhrase =
+          new RegExp(`^${NOUNS}$`, 'i').test(word) ||
+          /^(?:are|is|was|were|has|have|can|will|may|might|must|should|would|could)\b/i.test(after);
+        if (!nounPhrase) return m;
+      }
+      return startsSentence(str, offset) ? next.toUpperCase() : next;
+    },
   },
 ];
 
@@ -236,7 +386,8 @@ const PRE_RULES: ReplaceRule[] = [
     description: '"... API using [Ballerina](url)." -> "... API." (drops the phrase)',
     pattern:
       /\s+using\s+\[\s*(?:the\s+)?Ballerina(?:\s+(?:programming\s+)?language)?\s*\]\([^)\n]*\)(?=[.,;:!?)]|\s*$)/gim,
-    replace: () => '',
+    replace: (m: string, offset: number, str: string) =>
+      keepsMentionWhole(str, offset + m.length) ? m : '',
   },
   {
     id: 'link-before-word',
@@ -247,7 +398,10 @@ const PRE_RULES: ReplaceRule[] = [
     description: '"a [Ballerina](url) connector for X" -> "a connector for X" (drops the link)',
     pattern:
       /\[\s*(?:the\s+)?Ballerina(?:\s+Swan\s*Lake)?(?:\s+(?:programming\s+)?language)?\s*\]\([^)\n]*\)\s*(?=[A-Za-z`[])/gi,
-    replace: () => '',
+    // "[Ballerina](url) and Java" is a coordinated subject too: dropping the link would
+    // leave "Connectors for and Java".
+    replace: (m: string, offset: number, str: string) =>
+      keepsMentionWhole(str, offset + m.length) ? m : '',
   },
   // The two rules below rewrite a sentence that starts with a package identifier in code
   // ("The `ballerinax/zoom` is a connector ..."). They only touch the start of a sentence, so
@@ -287,13 +441,17 @@ function maskProtected(text: string): { masked: string; store: string[] } {
     .replace(/\]\([^)\n]*\)/g, (m: string) => `]${keep(m.slice(1))}`)
     .replace(/<[^>\n]+>/g, keep)
     .replace(/https?:\/\/[^\s<>)\]]+/g, keep)
-    .replace(/\b(?:e\.g|i\.e|etc|vs)\./gi, keep)
+    // Only the full stop is masked: the sentence splitter must not see it, but the
+    // rules still need to read the word ("vs." is a coordinator, "etc." is not).
+    .replace(/\b((?:e\.g|i\.e|etc|vs))\./gi, (_m: string, word: string) => `${word}${keep('.')}`)
     .replace(/^[ \t]*\|.*$/gm, keep);
   return { masked, store };
 }
 
 const restore = (text: string, store: string[]): string =>
-  text.replace(TOKEN_RE, (_m: string, i: string) => store[Number(i)]);
+  text
+    .replace(TOKEN_RE, (_m: string, i: string) => store[Number(i)])
+    .replace(ABBREV_RE, (_m: string, i: string) => store[Number(i)]);
 
 const contextAround = (str: string, index: number, length: number, store: string[]): string =>
   restore(str.slice(Math.max(0, index - 40), index + length + 40), store)
@@ -335,7 +493,7 @@ function dropSentences(
     const sentences = m[2].replace(/([.!?]+)(\s+)/g, '$1$2\u0001').split('\u0001');
     const kept: string[] = [];
     for (const sentence of sentences) {
-      const rule = rules.find((r) => r.test.test(sentence));
+      const rule = rules.find((r) => r.test.test(sentence) && !(r.decline && r.decline(sentence)));
       if (rule) {
         removed.push({
           rule: rule.id,

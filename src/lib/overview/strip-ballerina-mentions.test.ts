@@ -91,9 +91,6 @@ describe('stripBallerinaMentions', () => {
       expect(stripBallerinaMentions('A connector for Twilio for Ballerina.')).toBe(
         'A connector for Twilio.'
       );
-      expect(stripBallerinaMentions('Servers in Ballerina, enabling fast calls.')).toBe(
-        'Servers, enabling fast calls.'
-      );
     });
 
     it('removes a trailing "from Ballerina" glued to a link', () => {
@@ -108,6 +105,86 @@ describe('stripBallerinaMentions', () => {
       expect(stripBallerinaMentions('Base package for Ballerina containing data types.')).toBe(
         'Base package containing data types.'
       );
+    });
+
+    // A mention of the language sitting beside a second subject is the shape this rule
+    // must never cut: removing "Ballerina" would strand the preposition or the adjective
+    // and change what the sentence says. The module's contract is that anything it does not
+    // recognise is left untouched and reported as residual, so every shape below is
+    // asserted whole and with a residual rather than one word at a time.
+    describe('the language named alongside something else', () => {
+      const joined = [
+        'Connectors for Ballerina and Java.',
+        'Connectors for Ballerina or Java.',
+        'Connectors for Ballerina nor Java.',
+        'Connectors for Ballerina but Java.',
+        'Connectors for Ballerina plus Java.',
+        'Connectors for Ballerina AND Java.',
+        'Connectors for Ballerina Or Java.',
+        'Connectors for Ballerina & Java.',
+        'Connectors for Ballerina + Java.',
+        'Connectors for Ballerina versus Java.',
+        'Connectors for Ballerina vs Java.',
+        'Connectors for Ballerina as well as Java.',
+        'Connectors for Ballerina along with Java.',
+        'Connectors for Ballerina together with Java.',
+        'Connectors for Ballerina as an alternative to Java.',
+        'Connectors for the Ballerina language and Java.',
+        'Connectors for [Ballerina](https://ballerina.io/) and Java.',
+        'Connectors for [Ballerina](https://ballerina.io/) or Java.',
+        'Use it with Ballerina and Java.',
+        'A client in Ballerina and Java.',
+        'Ballerina and Java mix.',
+        'Ballerina, Java and Go connectors.',
+        'Connectors for Ballerina, Java and Go.',
+        'Connectors for Ballerina, Spring and Java.',
+        'It is written in Ballerina, Spring and Java.',
+        'Connectors using [Ballerina](https://ballerina.io/), Spring and Java.',
+        'Connectors for the Ballerina language, Spring and Java.',
+        'Servers in Ballerina, enabling fast calls.',
+        'Connectors for Ballerina, plus Java.',
+        'Connectors for Ballerina and/or Java.',
+        'Connectors for Ballerina vs. Java.',
+        'Connectors for Ballerina (and Java).',
+        'Connectors for Ballerina/Java interop.',
+        'Runs on Ballerina and on Java.',
+        'Ballerina: Java and Go connectors.',
+        'Connectors for Ballerina `core` and Java.',
+        'Connectors for Ballerina `core`, Java and Go.',
+        'Connectors for [Ballerina](https://ballerina.io/), Java and Go.',
+        'Use it with Ballerina alongside Java.',
+        'Ballerina interoperates with Java.',
+        'Intro. Ballerina interoperates with Java.',
+        'This connector runs in Ballerina in addition to Java.',
+        'Ballerina provides Kafka support.',
+        'Convert into native Ballerina and Java records.',
+      ];
+
+      it.each(joined)('leaves %s whole and reports the mention', (input) => {
+        const analysis = analyzeBallerinaMentions(input);
+        expect(analysis.text).toBe(input);
+        expect(analysis.residual.length).toBeGreaterThan(0);
+      });
+
+      // The phrase that goes on describing the package is still cut, and the adjective
+      // before a name still goes.
+      const stripped: [string, string][] = [
+        [
+          'Base package for Ballerina containing data types.',
+          'Base package containing data types.',
+        ],
+        ['A client for the Ballerina language.', 'A client.'],
+        ['Connects to Zoom from Ballerina.', 'Connects to Zoom.'],
+        [
+          'The Ballerina GitHub connector and the Java one.',
+          'The GitHub connector and the Java one.',
+        ],
+        ['Uses Ballerina-based services and Java ones.', 'Uses services and Java ones.'],
+      ];
+
+      it.each(stripped)('strips %s', (input, want) => {
+        expect(stripBallerinaMentions(input)).toBe(want);
+      });
     });
 
     it('removes "implemented in Ballerina" but keeps the rest of the sentence', () => {
